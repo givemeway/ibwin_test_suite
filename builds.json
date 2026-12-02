@@ -308,7 +308,7 @@
     "selection": "26",
     "osname": "posix",
     "hostname": "Linux-Test-Machine",
-    "working_dir": "/home/code/2026/tls-support/NonDedup/CLIENT/",
+    "working_dir": "/home/code/2026/Git2026/tls-support/NonDedup/CLIENT/",
     "isTestBed": 1,
     "oppositeBuild": "4"
   },
@@ -321,6 +321,54 @@
     "osname": "posix",
     "hostname": "Linux-Test-Machine",
     "working_dir": "/home/code/2026/tls-support/SYNC+DEDUP/CLIENT/",
+    "isTestBed": 1,
+    "oppositeBuild": "4"
+  },
+"28": {
+    "name": "Prod",
+    "executable": "idevsutil",
+    "release": "[CG-1.7.7] [DEDUP] [RELEASE] [2.0.0.7]",
+    "release_date": "[28/SEPT/2026]",
+    "selection": "28",
+    "osname": "posix",
+    "hostname": "Linux-Test-Machine",
+    "working_dir": "/home/code/2026/Git2026/tls-support/IDRIVE/CLIENT_PROD/",
+    "isTestBed": 1,
+    "oppositeBuild": "4"
+  },
+"29": {
+    "name": "Test",
+    "executable": "idevsutil",
+    "release": "[CG-1.7.7] [DEDUP] [RELEASE] [2.0.0.7]",
+    "release_date": "[28/SEPT/2026]",
+    "selection": "29",
+    "osname": "posix",
+    "hostname": "Linux-Test-Machine",
+    "working_dir": "/home/code/2026/Git2026/tls-support/IDRIVE/CLIENT/",
+    "isTestBed": 1,
+    "oppositeBuild": "4"
+  },
+"30": {
+    "name": "Prod",
+    "executable": "idevsutil",
+    "release": "[CG-1.7.7] [DEDUP] [RELEASE] [2.0.0.7]",
+    "release_date": "[11/AUG/2026]",
+    "selection": "30",
+    "osname": "posix",
+    "hostname": "Linux-Test-Machine",
+    "working_dir": "/home/code/2026/Git2026/evs-cli-dedup/CLIENT/",
+    "isTestBed": 1,
+    "oppositeBuild": "4"
+  },
+"31": {
+    "name": "Test",
+    "executable": "idevsutil",
+    "release": "[CG-1.7.7] [DEDUP] [RELEASE] [2.0.0.7]",
+    "release_date": "[28/SEPT/2026]",
+    "selection": "31",
+    "osname": "posix",
+    "hostname": "Linux-Test-Machine",
+    "working_dir": "/home/code/2026/Git2026/tls-support/IDRIVE/stdin/01Dec26/CLIENT/",
     "isTestBed": 1,
     "oppositeBuild": "4"
   }

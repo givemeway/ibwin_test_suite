@@ -33,6 +33,26 @@ def copy_tmp_dump(root: Path, userRoot: Path, username: str):
             print(f"Copied: {txt_file.name}")
 
 
+def copy_minfo(
+    root: Path,
+    userRoot: Path,
+    username: str,
+    server_root: str,
+    minfo: str,
+    filePath: str,
+    v: int,
+):
+    tmp_db_path = userRoot.joinpath(
+        username, "user_root_sz", server_root, filePath.lstrip("/"), minfo
+    )
+    dump_path = root.joinpath(f"minfo_{v:03d}")
+    if not dump_path.exists():
+        dump_path.mkdir(parents=True, exist_ok=True)
+
+    shutil.copy2(tmp_db_path, str(dump_path))
+    print(f"Copied: {tmp_db_path.name}")
+
+
 def log_to_file(log_file, message: str):
     with open(log_file, "a") as f:
         f.write(message + "\n")
@@ -350,7 +370,7 @@ def sha256(path: Path) -> str:
     return hex
 
 
-def sha256_chunked(path: Path, chunk_size: int) -> List[str]:
+def sha256_chunked(path: Path, chunk_size: int) -> list[str]:
     file_hash_chunked = []
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(chunk_size), b""):
@@ -556,7 +576,11 @@ def mutate_files(v, files: list[Path], size: int):
                 replace_data(file, file.stat().st_size // 3, 750_000, smaller)
 
 
-def mutate_cbt_files(v, files: list[Path], size: int = 1024 * 1024 * 1):  # size in kb
+def mutate_cbt_files(
+    v, files: list[Path], empty_split_count: int = 0, size: int = 1024 * 1024 * 1
+):  # size in kb
+
+    files_info = {}
     if v == 1:
         file_to_copy = (
             input("VMWare File Path: [/home/sandeep/vmware.vmdk] : ")
@@ -570,14 +594,32 @@ def mutate_cbt_files(v, files: list[Path], size: int = 1024 * 1024 * 1):  # size
             shutil.copy2(file_to_copy, str(file.parent))
             # create_test_file(file, size)
             print(f"V1: {file.name} : ", info(file))
+            size = file.stat().st_size
+            split_count = size // SPLIT_SIZE
+            if split_count == 0:
+                raise ValueError("Split Count should be greater than 0")
+
+            empty_splits = []
+            if empty_split_count > 0:
+                for split in range(split_count - empty_split_count, split_count):
+                    empty_splits.append(f"{split:04d}")
+
+            if str(file) not in files_info:
+                files_info[str(file)] = {
+                    "empty": empty_splits,
+                }
+        return files_info
+
     if v > 1:
         # rng = random.Random(v)
-        files_info = {}
         cbt_info = {}
         for file in files:
-            splits_info = get_splits_and_blocks_to_modify(file=file, seed=v)
+            splits_info = get_splits_and_blocks_to_modify(
+                file=file, seed=v, empty_split_count=empty_split_count
+            )
             matched_splits = splits_info["matched_splits"]
             to_be_modified_splits = splits_info["modified_splits"]
+            empty_splits = splits_info["empty_splits"]
 
             for split_fname, blocks in to_be_modified_splits.items():
                 for i, file_block in enumerate(blocks):
@@ -591,22 +633,30 @@ def mutate_cbt_files(v, files: list[Path], size: int = 1024 * 1024 * 1):  # size
                         cbt_info[split_fname].append(split_block)
 
             if str(file) not in files_info:
-                files_info[str(file)] = {"matched": matched_splits, "cbt": cbt_info}
+                files_info[str(file)] = {
+                    "matched": matched_splits,
+                    "cbt": cbt_info,
+                    "empty": empty_splits,
+                }
 
         print_cbt_info_considered(files_info=files_info)
 
         return files_info
 
 
-def get_splits_and_blocks_to_modify(file: Path, seed: int = 123456):
+def get_splits_and_blocks_to_modify(
+    file: Path, seed: int = 123456, empty_split_count: int = 0
+):
     try:
         rng = random.Random(seed)
         size = file.stat().st_size
         total_blocks = size // BLOCK_SIZE
-        split_count = size // SPLIT_SIZE
+        split_count_initial = size // SPLIT_SIZE
 
-        if split_count == 0:
+        if split_count_initial == 0:
             return {}
+        total_blocks = total_blocks - empty_split_count * BLOCKS_IN_SPLIT
+        split_count = split_count_initial - empty_split_count
 
         # blocks_per_split = SPLIT_SIZE // BLOCK_SIZE
         # no_of_splits_to_modify = rng.randint(1, split_count)
@@ -635,20 +685,23 @@ def get_splits_and_blocks_to_modify(file: Path, seed: int = 123456):
 
         splits_modified = set()
         all_split_names = set()
-
         for v in range(split_count):
             name = file.name + f"_{v:04d}"
             split_fname = str(file.parent.joinpath(name))
             all_split_names.add(split_fname)
-
         no_of_blocks_to_modify = rng.randint(1, total_blocks)
+        no_of_splits_to_modify = rng.randint(1, split_count)
+        splits_to_modify = rng.sample(range(split_count), no_of_splits_to_modify)
 
         blocks_to_modify = rng.sample(range(total_blocks), no_of_blocks_to_modify)
 
+        splits_to_modify = set(splits_to_modify)
         modified_splits = {}
 
         for block in blocks_to_modify:
             split = block // BLOCKS_IN_SPLIT
+            if split in splits_to_modify:
+                continue
             # block_start = split * BLOCKS_IN_SPLIT
             # block_end = min(block_start + BLOCKS_IN_SPLIT, total_blocks)
             name = file.name + f"_{split:04d}"
@@ -663,9 +716,14 @@ def get_splits_and_blocks_to_modify(file: Path, seed: int = 123456):
 
         matched_splits = list(all_split_names - splits_modified)
 
+        empty_splits = []
+        if empty_split_count > 0:
+            for split in range(split_count, split_count_initial):
+                empty_splits.append(f"{split:04d}")
         return {
             "matched_splits": matched_splits,
             "modified_splits": modified_splits,
+            "empty_splits": empty_splits,
         }
 
     except Exception as e:
@@ -688,6 +746,34 @@ def print_cbt_info_considered(files_info: dict):
             print(f"In the file {Path(fname).name} no splits will be matched.")
 
 
+def prepare_filelist_for_empty_split(
+    split_bkp_set_path: Path,
+    fl: Path,
+    mode: str,
+    original_files_to_split,
+    v,
+    empty_splits: list[str],
+):
+    try:
+        with fl.open(mode, encoding="utf-8") as f:
+            for item in split_bkp_set_path.rglob("*"):
+                if (
+                    item.is_file()
+                    and str(item) in original_files_to_split
+                    and not str(item).endswith(".json")
+                    and not str(item).endswith("_config.xml")
+                ):  # Ensure we only add actual files, not subdirectories
+                    fname = item.name
+                    ori_fpath = split_bkp_set_path.joinpath(fname)
+                    if os.name == "nt":
+                        ori_fpath = toPosix(ori_fpath)
+                    for split in empty_splits:
+                        f.writelines(str(ori_fpath) + ":" + split + "\n")
+    except Exception as e:
+        print(e)
+        return
+
+
 def add_split_files_with_session(
     split_bkp_set_path: Path,
     sessionID: str,
@@ -697,8 +783,10 @@ def add_split_files_with_session(
     v,
     isCBT: bool = False,
     cbt_splits=[],
+    empty_splits: list[str] = [],
 ):
     try:
+        empty_splits_set = set(empty_splits)
         with fl.open(mode, encoding="utf-8") as f:
             if isCBT and v > 1:
                 for split in cbt_splits:
@@ -718,7 +806,13 @@ def add_split_files_with_session(
                         ori_fpath = split_bkp_set_path.joinpath(fname)
                         if os.name == "nt":
                             ori_fpath = toPosix(ori_fpath)
-                        f.writelines(str(ori_fpath) + ":" + sessionID + "\n")
+                        name_parts = fname.split("_")
+                        suffix = ""
+                        if len(name_parts) > 1:
+                            suffix = name_parts[-1]
+                        if str(suffix) not in empty_splits_set:
+                            f.writelines(str(ori_fpath) + ":" + sessionID + "\n")
+
     except Exception as e:
         print(e)
         return

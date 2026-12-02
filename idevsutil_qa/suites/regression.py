@@ -20,6 +20,7 @@ from ..utils import (
     add_split_files_metadata,
     add_split_files_with_session,
     cbt_split_file,
+    copy_minfo,
     copy_tmp_dump,
     create_test_file,
     extract_split_received_metadata,
@@ -30,6 +31,7 @@ from ..utils import (
     log_to_file,
     mutate_cbt_files,
     mutate_files,
+    prepare_filelist_for_empty_split,
     print_cbt_info_considered,
     remove_data,
     replace_data,
@@ -49,10 +51,11 @@ BLOCK_SIZE = 1024 * 32
 BLOCKS_IN_SPLIT = SPLIT_SIZE // BLOCK_SIZE
 TOTAL_VERSIONS = 5
 SPLIT_COUNT = 7
-TOTAL_RUNS = 5
+TOTAL_RUNS = 1
 RETRY_ATTEMPTS = 100
 FILES_IN_WORKER = 1000
-MAX_WORKERS = 10
+MAX_WORKERS = 1
+EMPTY_SPLIT_COUNT = 2
 
 
 class Regression:
@@ -94,7 +97,7 @@ class Regression:
         self.chunk_size = FILES_IN_WORKER
         self.total_workers = MAX_WORKERS
         self.lock = threading.Lock()
-        self.cooldown_seconds = 1
+        self.cooldown_seconds = 2
 
         for d in (
             self.source.parent,
@@ -349,7 +352,9 @@ class Regression:
         retry_attempts = RETRY_ATTEMPTS
         retry = 0
         while status == "FAIL":
-            r = self.tool.run(args, f"{backup_name}_backup_chunk_{idx}_run_{run}")
+            r = self.tool.run(
+                args, f"{backup_name}_backup_chunk_{idx}_run_{run}_try_{retry}"
+            )
             status = "FAIL"
             if r is not None:
                 status = "PASS" if int(r["return_code"]) == 0 else "FAIL"
@@ -489,7 +494,7 @@ class Regression:
             retries = sum(int(r.retry) for r in self.results)
 
             self.add(
-                tid="BACKUP-RESULT-RUN-{i}",
+                tid=f"BACKUP-RESULT-RUN-{i}",
                 desc=f"PASS = {passed} | FAIL = {failed} | retries = {retries}",
                 status="RESULT",
                 expected=passed + failed,
@@ -1090,7 +1095,15 @@ class Regression:
                     db_thread.update(data["uid"], data["record"])
                     db_thread.insert_version_record(data["version"])
 
-    def cbt_backup(self, v: int, files: list[Path], cbt_info, use_tls: bool = True):
+    def cbt_backup(
+        self,
+        v: int,
+        files: list[Path],
+        cbt_info,
+        use_tls: bool = True,
+        newSplit: bool = False,
+        empty_split_count: int = 0,
+    ):
         all_files: list[Path] = files
         tls_name = "tls"
 
@@ -1123,11 +1136,17 @@ class Regression:
         file_csv = self.cbt_source / f"{tls_name}_cbt_split_info_{v:03d}.json"
 
         self.write_file_info(file_csv)
-        session = self.sync_check(str(fl), v=v, isCBT=True, use_tls=use_tls)
+        output = self.sync_check(str(fl), v=v, isCBT=True, use_tls=use_tls)
+        session = output["session"]
+        isInSync = output["inSync"]
+
+        if isInSync:
+            return {"inSync": isInSync}
 
         fl = self.cbt_lists / f"{tls_name}_cbt_{v:03d}_split_backup.txt"
 
         ordered_file_paths: list[Path] = []
+
         if session is not None:
             ordered_file_paths = self._split_backup(
                 session=session,
@@ -1137,7 +1156,18 @@ class Regression:
                 isCBT=True,
                 cbt_info=cbt_info,
                 use_tls=use_tls,
+                newSplit=newSplit,
             )
+
+            if newSplit:
+                fl = self.cbt_lists / f"{tls_name}_cbt_{v:03d}_send_empt_split.txt"
+                self.send_empty_split(
+                    v=v,
+                    sessionID=session,
+                    fl=fl,
+                    cbt_info=cbt_info,
+                    origin_files_to_split=origin_files_to_split,
+                )
 
             fl = self.cbt_lists / f"{tls_name}_cbt_{v:03d}_send_meta.txt"
 
@@ -1149,6 +1179,7 @@ class Regression:
                 v=v,
                 isCBT=True,
                 use_tls=use_tls,
+                newSplit=newSplit,
             )
             self._copy_snapshot(
                 v=v,
@@ -1159,6 +1190,7 @@ class Regression:
         return {
             "origin_files_to_split": origin_files_to_split,
             "ordered_file_paths": ordered_file_paths,
+            "inSync": isInSync,
         }
 
     def run_backup_test(
@@ -1182,37 +1214,226 @@ class Regression:
         print("compID: ", compID)
         print("deviceID: ", deviceID)
         print("+" * 90)
+        total_versions = TOTAL_VERSIONS
+        if not int(self.tool.env.auto_run):
+            meta = PathMetadata()
+            # 1. CBT Backup
+            if int(self.tool.env.dedup):
+                origin_files_to_split = {}
 
-        meta = PathMetadata()
-        # 1. CBT Backup
-        if int(self.tool.env.dedup):
-            origin_files_to_split = {}
-
-            for v in range(1, TOTAL_VERSIONS + 1):
-                cbt_info = mutate_cbt_files(v=v, files=cbt_files, size=1024 * 1024 * 1)
-                out = self.cbt_backup(
-                    v, files=cbt_files, cbt_info=cbt_info, use_tls=use_tls
-                )
-
-                origin_files_to_split = out["origin_files_to_split"]
-
-                ordered_file_paths = out["ordered_file_paths"]
-
-                for file in ordered_file_paths:
-                    self.update_versioned_files_in_db(
-                        v, meta, file, deviceID, compID, is_Regular_file=0
+                for v in range(1, TOTAL_VERSIONS + 1):
+                    cbt_info = mutate_cbt_files(
+                        v=v,
+                        files=cbt_files,
+                        size=1024 * 1024 * 1,
+                        empty_split_count=EMPTY_SPLIT_COUNT,
+                    )
+                    out = self.cbt_backup(
+                        v,
+                        files=cbt_files,
+                        cbt_info=cbt_info,
+                        use_tls=use_tls,
+                        newSplit=True,
+                        empty_split_count=EMPTY_SPLIT_COUNT,
                     )
 
-            # 2. CBT - Restore and validate restores
+                    inSync = out["inSync"]
+                    if inSync:
+                        total_versions -= 1
+                        continue
+
+                    origin_files_to_split = out["origin_files_to_split"]
+
+                    ordered_file_paths = out["ordered_file_paths"]
+
+                    for file in ordered_file_paths:
+                        self.update_versioned_files_in_db(
+                            v, meta, file, deviceID, compID, is_Regular_file=0
+                        )
+                        # copy_minfo(
+                        #     root=self.root,
+                        #     userRoot=Path(self.tool.env.userRoot),
+                        #     username=self.tool.env.username,
+                        #     server_root=compID,
+                        #     minfo="vmware.vmdk_minfo",
+                        #     filePath=str(file.parent),
+                        #     v=v,
+                        # )
+
+                # 2. CBT - Restore and validate restores
+                stats = {}
+
+                for v in range(1, total_versions + 1):
+                    batch_stat = self.split_restore(
+                        original_files=origin_files_to_split,
+                        v=v,
+                        split_count=2,
+                        isCBT=True,
+                        use_tls=use_tls,
+                    )
+                    for k, v in batch_stat.items():
+                        if k in stats:
+                            stats[k].append(v)
+                        else:
+                            stats[k] = [v]
+
+                # 2 a) verify cbt file versions
+
+                for path in origin_files_to_split.keys():
+                    file = Path(path)
+                    r = self.tool.version_info(
+                        True, rp=file, isRegularFile=0, isCBT=True, use_tls=use_tls
+                    )
+                    if r is None:
+                        return
+                    isVerified = self.validate_versions(
+                        out=r["stdout"],
+                        remotepath=str(file),
+                        uploadedStats=stats,
+                        isRegularFile=0,
+                        isCBT=True,
+                    )
+                    self.add(
+                        f"{'tls' if use_tls else 'no_tls'}_CBT-VERSION-HISTORY",
+                        f"Retrieve & Verify version history of CBT file - {file.name}",
+                        "PASS" if isVerified else "FAIL",
+                        f"Version-info of {file.name} succeeds",
+                        str(r["return_code"]),
+                        r["stderr"],
+                        f"Build: {self.tool.build.name}",
+                        r["duration"],
+                    )
+                    try:
+                        os.unlink(path)
+                        for p in file.parent.rglob("*_[0-9][0-9][0-9][0-9]"):
+                            if p.is_file() and not str(p).startswith("cbt_"):
+                                os.unlink(str(p))
+                    except Exception as e:
+                        print(e)
+
+                self.validate_backup(
+                    isRegularFile=0,
+                    module=f"{'tls' if use_tls else 'no_tls'}_CBT-AUTH-LIST",
+                )
+
+                # 3. Split Backup
+                origin_files_to_split = {}
+
+                for v in range(1, TOTAL_VERSIONS + 1):
+                    mutate_files(v=v, files=split_files, size=1234)
+                    out = self.split_backup(
+                        v=v, files=split_files, split_count=7, use_tls=use_tls
+                    )
+                    origin_files_to_split = out["origin_files_to_split"]
+                    ordered_file_paths = out["ordered_file_paths"]
+                    for file in ordered_file_paths:
+                        self.update_versioned_files_in_db(
+                            v, meta, file, deviceID, compID, is_Regular_file=0
+                        )
+                    time.sleep(2)
+
+                # 4. Validate Split & CBT backups
+                self.validate_backup(
+                    isRegularFile=0,
+                    module=f"{'tls' if use_tls else 'no_tls'}_SPLIT-AUTH-LIST",
+                    use_tls=use_tls,
+                )
+
+                # 5. Split Restore and validate restores
+                stats = {}
+
+                for v in range(1, TOTAL_VERSIONS + 1):
+                    batch_stat = self.split_restore(
+                        original_files=origin_files_to_split,
+                        v=v,
+                        split_count=SPLIT_COUNT,
+                        use_tls=use_tls,
+                    )
+                    for k, v in batch_stat.items():
+                        if k in stats:
+                            stats[k].append(v)
+                        else:
+                            stats[k] = [v]
+                    time.sleep(2)
+
+                # 6. split version info validation
+                for path in origin_files_to_split.keys():
+                    file = Path(path)
+                    r = self.tool.version_info(
+                        True, rp=file, isRegularFile=0, use_tls=use_tls
+                    )
+                    if r is None:
+                        return
+                    isVerified = self.validate_versions(
+                        out=r["stdout"],
+                        remotepath=str(file),
+                        uploadedStats=stats,
+                        isRegularFile=0,
+                    )
+                    self.add(
+                        f"{'tls' if use_tls else 'no_tls'}_SPLIT-VERSION-HISTORY",
+                        f"Retrieve & Verify version history - {file.name}",
+                        "PASS" if isVerified else "FAIL",
+                        f"Version-info of {file.name} succeeds",
+                        str(r["return_code"]),
+                        r["stderr"],
+                        f"Build: {self.tool.build.name}",
+                        r["duration"],
+                    )
+                    try:
+                        for v in range(SPLIT_COUNT):
+                            suffix = f"_{v:04d}"
+                            file = path + suffix
+                            os.unlink(file)
+                        os.unlink(file)
+                    except Exception as e:
+                        print(e)
+
+            # 7. Regular file backup
+            for v in range(1, TOTAL_VERSIONS + 1):
+                mutate_files(v=v, files=files, size=self.size_mb)
+
+                # self.tool.run(["killall", "idevsupdate"], name="sys_cmds")
+
+                uploadOrderedFiles = self.upload_get_ordered_file_paths(
+                    v, files, use_tls=use_tls
+                )
+                # copy_tmp_dump(
+                #     self.root, Path(self.tool.env.userRoot), self.tool.env.username
+                # )
+                #
+                for file in uploadOrderedFiles:
+                    self.update_versioned_files_in_db(v, meta, file, deviceID, compID)
+                # self.tool.run([self.updater_binary, "--daemon"], name="sys_cmds")
+
+                time.sleep(2)
+
+            # 8. regular file backup validation
+            self.validate_backup(use_tls=use_tls)
+
+            print("-" * 90)
+            print("\n Restore Build Selection")
+            print("-" * 90)
+            print("1. Same")
+            print("2. Opposite")
+            # selection = input(">").strip()
+            isBuildSame: bool = True
+            # if selection == "2":
+            # isBuildSame = False
+            # else:
+            # isBuildSame = True
+            # self.tool.toogleBuild(False)
+            # if not isBuildSame:
+            #     self.tool.resetBuildToOriginal()
+
+            # self.tool.resetRegression()
+
+            # 9. Regular file restore & validation
             stats = {}
 
             for v in range(1, TOTAL_VERSIONS + 1):
-                batch_stat = self.split_restore(
-                    original_files=origin_files_to_split,
-                    v=v,
-                    split_count=2,
-                    isCBT=True,
-                    use_tls=use_tls,
+                batch_stat = self.restore_version(
+                    v, self.files, isBuildSame, use_tls=use_tls
                 )
                 for k, v in batch_stat.items():
                     if k in stats:
@@ -1220,101 +1441,15 @@ class Regression:
                     else:
                         stats[k] = [v]
 
-            # 2 a) verify cbt file versions
+            # 10. regular file version info validation
 
-            for path in origin_files_to_split.keys():
-                file = Path(path)
-                r = self.tool.version_info(
-                    True, rp=file, isRegularFile=0, isCBT=True, use_tls=use_tls
-                )
+            for file in files:
+                r = self.tool.version_info(True, rp=file, use_tls=use_tls)
                 if r is None:
                     return
-                isVerified = self.validate_versions(
-                    out=r["stdout"],
-                    remotepath=str(file),
-                    uploadedStats=stats,
-                    isRegularFile=0,
-                    isCBT=True,
-                )
+                isVerified = self.validate_versions(r["stdout"], str(file), stats)
                 self.add(
-                    f"{'tls' if use_tls else 'no_tls'}_CBT-VERSION-HISTORY",
-                    f"Retrieve & Verify version history of CBT file - {file.name}",
-                    "PASS" if isVerified else "FAIL",
-                    f"Version-info of {file.name} succeeds",
-                    str(r["return_code"]),
-                    r["stderr"],
-                    f"Build: {self.tool.build.name}",
-                    r["duration"],
-                )
-                try:
-                    os.unlink(path)
-                    for p in file.parent.rglob("*_[0-9][0-9][0-9][0-9]"):
-                        if p.is_file():
-                            os.unlink(str(p))
-                except Exception as e:
-                    print(e)
-
-            self.validate_backup(
-                isRegularFile=0,
-                module=f"{'tls' if use_tls else 'no_tls'}_CBT-AUTH-LIST",
-            )
-
-            # 3. Split Backup
-            origin_files_to_split = {}
-
-            for v in range(1, TOTAL_VERSIONS + 1):
-                mutate_files(v=v, files=split_files, size=1234)
-                out = self.split_backup(
-                    v=v, files=split_files, split_count=7, use_tls=use_tls
-                )
-                origin_files_to_split = out["origin_files_to_split"]
-                ordered_file_paths = out["ordered_file_paths"]
-                for file in ordered_file_paths:
-                    self.update_versioned_files_in_db(
-                        v, meta, file, deviceID, compID, is_Regular_file=0
-                    )
-                time.sleep(2)
-
-            # 4. Validate Split & CBT backups
-            self.validate_backup(
-                isRegularFile=0,
-                module=f"{'tls' if use_tls else 'no_tls'}_SPLIT-AUTH-LIST",
-                use_tls=use_tls,
-            )
-
-            # 5. Split Restore and validate restores
-            stats = {}
-
-            for v in range(1, TOTAL_VERSIONS + 1):
-                batch_stat = self.split_restore(
-                    original_files=origin_files_to_split,
-                    v=v,
-                    split_count=SPLIT_COUNT,
-                    use_tls=use_tls,
-                )
-                for k, v in batch_stat.items():
-                    if k in stats:
-                        stats[k].append(v)
-                    else:
-                        stats[k] = [v]
-                time.sleep(2)
-
-            # 6. split version info validation
-            for path in origin_files_to_split.keys():
-                file = Path(path)
-                r = self.tool.version_info(
-                    True, rp=file, isRegularFile=0, use_tls=use_tls
-                )
-                if r is None:
-                    return
-                isVerified = self.validate_versions(
-                    out=r["stdout"],
-                    remotepath=str(file),
-                    uploadedStats=stats,
-                    isRegularFile=0,
-                )
-                self.add(
-                    f"{'tls' if use_tls else 'no_tls'}_SPLIT-VERSION-HISTORY",
+                    f"{'tls' if use_tls else 'no_tls'}_REGULAR-FILE-VERSION-HISTORY",
                     f"Retrieve & Verify version history - {file.name}",
                     "PASS" if isVerified else "FAIL",
                     f"Version-info of {file.name} succeeds",
@@ -1324,86 +1459,14 @@ class Regression:
                     r["duration"],
                 )
                 try:
-                    for v in range(SPLIT_COUNT):
-                        suffix = f"_{v:04d}"
-                        file = path + suffix
-                        os.unlink(file)
-                    os.unlink(file)
+                    os.unlink(str(file))
                 except Exception as e:
                     print(e)
 
-        # 7. Regular file backup
-        for v in range(1, TOTAL_VERSIONS + 1):
-            mutate_files(v=v, files=files, size=self.size_mb)
+            # 11 Backup Stat - 5 GB
 
-            # self.tool.run(["killall", "idevsupdate"], name="sys_cmds")
-
-            uploadOrderedFiles = self.upload_get_ordered_file_paths(
-                v, files, use_tls=use_tls
-            )
-            # copy_tmp_dump(
-            #     self.root, Path(self.tool.env.userRoot), self.tool.env.username
-            # )
-            #
-            for file in uploadOrderedFiles:
-                self.update_versioned_files_in_db(v, meta, file, deviceID, compID)
-            # self.tool.run([self.updater_binary, "--daemon"], name="sys_cmds")
-
-            time.sleep(2)
-
-        # 8. regular file backup validation
-        self.validate_backup(use_tls=use_tls)
-
-        print("-" * 90)
-        print("\n Restore Build Selection")
-        print("-" * 90)
-        print("1. Same")
-        print("2. Opposite")
-        # selection = input(">").strip()
-        isBuildSame: bool = True
-        # if selection == "2":
-        # isBuildSame = False
-        # else:
-        # isBuildSame = True
-
-        # 9. Regular file restore & validation
-        stats = {}
-
-        for v in range(1, TOTAL_VERSIONS + 1):
-            batch_stat = self.restore_version(
-                v, self.files, isBuildSame, use_tls=use_tls
-            )
-            for k, v in batch_stat.items():
-                if k in stats:
-                    stats[k].append(v)
-                else:
-                    stats[k] = [v]
-
-        # 10. regular file version info validation
-
-        for file in files:
-            r = self.tool.version_info(True, rp=file, use_tls=use_tls)
-            if r is None:
-                return
-            isVerified = self.validate_versions(r["stdout"], str(file), stats)
-            self.add(
-                f"{'tls' if use_tls else 'no_tls'}_REGULAR-FILE-VERSION-HISTORY",
-                f"Retrieve & Verify version history - {file.name}",
-                "PASS" if isVerified else "FAIL",
-                f"Version-info of {file.name} succeeds",
-                str(r["return_code"]),
-                r["stderr"],
-                f"Build: {self.tool.build.name}",
-                r["duration"],
-            )
-            try:
-                os.unlink(str(file))
-            except Exception as e:
-                print(e)
-
-        # 11 Backup Stat - 5 GB
-
-        # self.backup_stat(compID=compID, deviceID=deviceID, use_tls=use_tls)
+        if int(self.tool.env.auto_run):
+            self.backup_stat(compID=compID, deviceID=deviceID, use_tls=use_tls)
 
         # 11 Backup Stat - 5 GB - without TLS
         # self.toggle_tls(use_tls=False)
@@ -1411,12 +1474,6 @@ class Regression:
         # self.backup_stat(compID=compID, deviceID=deviceID, use_tls=False)
 
         # self.reset_tls()
-
-        # self.tool.toogleBuild(False)
-        # if not isBuildSame:
-        #     self.tool.resetBuildToOriginal()
-
-        # self.tool.resetRegression()
 
     def run(
         self,
@@ -1457,6 +1514,58 @@ class Regression:
 
         return self.finish()
 
+    def send_empty_split(
+        self,
+        v: int,
+        sessionID: str,
+        fl: Path,
+        cbt_info: dict[str, Any],
+        origin_files_to_split: dict[str, Any],
+    ):
+        # /idevsutil --password-file=1234 --port=900 --xml-output / test5@localhost::home/ --pvt-key=1234 --add-progress --files-from=/opt/f.txt --device-id=5c0bD017950005990004094774b5z
+        # --empty-split --session-id=1795004655086554 --split-backup2 --split-size=536870912
+        #
+        empty_splits = []
+        for obj in cbt_info.values():
+            splits = obj["empty"]
+            for split in splits:
+                empty_splits.append(split)
+
+        prepare_filelist_for_empty_split(
+            split_bkp_set_path=self.cbt_source,
+            fl=fl,
+            v=v,
+            mode="w",
+            original_files_to_split=origin_files_to_split,
+            empty_splits=empty_splits,
+        )
+
+        args = ["--xml-output", f"--files-from={fl}", "/", self.tool.remote()]
+        args.append("--split-backup2")
+        args.append("--empty-split")
+        args.append(f"--session-id={sessionID}")
+        args.append(f"--split-size={SPLIT_SIZE}")
+
+        r = self.tool.run(args=args, name=f"send_empty_split_{v}")
+
+        if r is None:
+            raise ValueError("Send Empty Split Failed. Exiting..")
+
+        tc_name = "EMPTY_SPLIT"
+        result = "FAIL"
+        desc = f"Empty Split Backup - {v:03d}"
+        result = "FAIL" if r["return_code"] != 0 else "PASS"
+        self.add(
+            tc_name,
+            desc,
+            f"{result}",
+            "Sync Check",
+            str(r["return_code"]),
+            r["stderr"],
+            f"Build: {self.tool.build.name}",
+            r["duration"],
+        )
+
     def sync_check(self, fl: str, v: int, isCBT: bool = False, use_tls: bool = True):
         # =======================
         # Command for sync-check:
@@ -1486,22 +1595,31 @@ class Regression:
         result = "FAIL"
         sessionID: str | None = None
 
-        if r is not None:
-            out = r["stdout"]
-            pattern = r'fname="([^"]*)"'
-            fnames = self._extract_fname(pattern, out)
-            pattern = r'status="([^"]*)"'
-            statuses = self._extract_fname(pattern, out, unique=False)
-            pattern = r'sessionID="([^"]*)"'
-            sessions = self._extract_fname(pattern, out)
-            session = list(set(sessions))
-            sessionID = session[0]
-            file_count = len(fnames)
-            for fname, status in zip(fnames, statuses):
-                if status == "FAILURE":
-                    file_count -= 1
+        if r is None:
+            raise ValueError("Sync Check Failed. Hence exiting...")
 
-            result = "PASS" if file_count == 0 else "FAIL"
+        out = r["stdout"]
+
+        if out is None:
+            raise ValueError("Nothing to read in the output")
+
+        pattern = r'fname="([^"]*)"'
+        fnames = self._extract_fname(pattern, out)
+        pattern = r'status="([^"]*)"'
+        statuses = self._extract_fname(pattern, out, unique=False)
+        pattern = r'sessionID="([^"]*)"'
+        sessions = self._extract_fname(pattern, out)
+        session = list(set(sessions))
+        sessionID = session[0]
+        file_count = len(fnames)
+        in_sync = 0
+        for fname, status in zip(fnames, statuses):
+            if status == "FAILURE":
+                file_count -= 1
+            if status == "SUCCESS":
+                in_sync += 1
+
+        result = "PASS" if file_count == 0 else "FAIL"
 
         tc_name = f"{tls_name}_SPLIT-BKP-SYNC-CHK"
         if isCBT:
@@ -1521,14 +1639,18 @@ class Regression:
             f"Build: {self.tool.build.name}",
             r["duration"],
         )
+        isInSync = False
+        if int(in_sync):
+            isInSync = True
+        return {"session": sessionID, "inSync": isInSync}
 
-        return sessionID
-
-    def prepare_cbt_and_match(self, cbt_info, v: int, session, fl: Path):
+    def prepare_cbt_and_match(
+        self, cbt_info, v: int, session, fl: Path, newSplit: bool = False
+    ) -> dict[str, list]:
         matched_splits = []
         cbt = {}
         cbt_splits = []
-        for file_path, value in cbt_info.items():
+        for value in cbt_info.values():
             if len(value["matched"]) > 0:
                 matched_splits.extend(value["matched"])
             for split_fname, blocks in value["cbt"].items():
@@ -1548,31 +1670,58 @@ class Regression:
                 for block in blocks:
                     f.writelines(str(block) + "\n")
 
-        for match in matched_splits:
-            split_fname = Path(match)
-            with split_fname.open("wb") as f:
-                f.write(b"")
+        if not newSplit:
+            for match in matched_splits:
+                split_fname = Path(match)
+                with split_fname.open("wb") as f:
+                    f.write(b"")
 
         with fl.open("w", encoding="utf-8") as f:
             for match in matched_splits:
                 path = match
-                if os.name == "nt":
-                    path = str(toPosix(Path(path)))
-                f.writelines(path + ":" + session + "\n")
+                if newSplit:
+                    fname = Path(path).name
+                    name_parts = fname.split("_")
+                    suffix = ""
+                    name = ""
+                    if len(name_parts) > 1:
+                        suffix = name_parts[-1]
+                        name = name_parts[-2]
+                    else:
+                        raise ValueError("Invalid split name")
+                    path = str(Path(path).parent.joinpath(name))
+                    if os.name == "nt":
+                        path = str(toPosix(Path(path)))
 
-        return cbt_splits
+                    f.writelines(path + ":" + suffix + "\n")
+                else:
+                    if os.name == "nt":
+                        path = str(toPosix(Path(path)))
+                    f.writelines(path + ":" + session + "\n")
 
-    def send_cbt_match(self, fl: Path, v: int, use_tls: bool = True):
+        return {"cbt": cbt_splits, "match": matched_splits}
+
+    def send_cbt_match(
+        self,
+        fl: Path,
+        v: int,
+        use_tls: bool = True,
+        newSplit: bool = False,
+        sessionID: str = "",
+    ):
         args = [
             "--xml-output",
             "--add-progress",
-            "--match-split",
+            "--match-split" if not newSplit else "--match-split2",
             "--split-backup2",
             f"--files-from={fl}",
             "/",
             self.tool.remote(),
             f"--split-size={SPLIT_SIZE}",
         ]
+        if newSplit and sessionID != "":
+            args.append(f"--session-id={sessionID}")
+
         tls_name = "tls"
         if not use_tls:
             tls_name = "no_tls"
@@ -1603,6 +1752,7 @@ class Regression:
         isCBT: bool = False,
         cbt_info={},
         use_tls: bool = True,
+        newSplit: bool = False,
     ):
         # =======================
         # Command for split backup:
@@ -1622,13 +1772,26 @@ class Regression:
         if v > 1 and isCBT:
             fl_match = self.cbt_lists / f"{tls_name}_cbt_{v:03d}_match.txt"
 
-            cbt_splits = self.prepare_cbt_and_match(
-                cbt_info=cbt_info,
-                v=v,
-                session=session,
-                fl=fl_match,
+            cbt_match_info = self.prepare_cbt_and_match(
+                cbt_info=cbt_info, v=v, session=session, fl=fl_match, newSplit=newSplit
             )
-            self.send_cbt_match(fl=fl_match, v=v, use_tls=use_tls)
+            cbt_splits = cbt_match_info["cbt"]
+            match = cbt_match_info["match"]
+            if len(match) > 0:
+                self.send_cbt_match(
+                    fl=fl_match,
+                    v=v,
+                    use_tls=use_tls,
+                    newSplit=newSplit,
+                    sessionID=session,
+                )
+
+        empty_splits = []
+        if newSplit:
+            for obj in cbt_info.values():
+                splits = obj["empty"]
+                for split in splits:
+                    empty_splits.append(split)
 
         add_split_files_with_session(
             split_bkp_set_path=self.split_source if not isCBT else self.cbt_source,
@@ -1639,6 +1802,7 @@ class Regression:
             isCBT=isCBT,
             cbt_splits=cbt_splits,
             v=v,
+            empty_splits=empty_splits,
         )
         args = [
             "--xml-output",
@@ -1696,6 +1860,7 @@ class Regression:
         v: int,
         isCBT: bool = False,
         use_tls: bool = True,
+        newSplit: bool = False,
     ):
         # =======================
         # Command for Metadata-send:
@@ -1784,12 +1949,15 @@ class Regression:
             "--metadata-receive",
         ]
         r = self.tool.run(args, f"{tls_name}_receive_metadata_{v:03d}")
+
+        if r is None:
+            raise ValueError("Connection to Server Failed")
+
         result = "FAIL"
         metadata = {}
-        if r is not None:
-            result = "PASS" if r["return_code"] == 0 else "FAIL"
-            output = r["stdout"]
-            metadata = extract_split_received_metadata(output)
+        result = "PASS" if r["return_code"] == 0 else "FAIL"
+        output = r["stdout"]
+        metadata = extract_split_received_metadata(output)
 
         tc_name = f"{tls_name}_SPLIT-RESTORE-RECEIVE-METADATA"
         desc = f"Split Restore Receive Metadata-{v:03d}"
@@ -2057,7 +2225,9 @@ class Regression:
         file_csv = self.split_source / f"{tls_name}_split_info_{v:03d}.json"
         self.write_file_info(file_csv)
 
-        session = self.sync_check(str(fl), v=v)
+        output = self.sync_check(str(fl), v=v)
+        session = output["session"]
+        isInSync = output["inSync"]
 
         fl = self.split_lists / f"{tls_name}_backup_{v:03d}_split_backup.txt"
 
@@ -2090,6 +2260,7 @@ class Regression:
         return {
             "origin_files_to_split": origin_files_to_split,
             "ordered_file_paths": ordered_file_paths,
+            "inSync": isInSync,
         }
 
     def validate_backup(

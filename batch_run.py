@@ -6,7 +6,7 @@ import time
 
 NUM_INSTANCES = 1
 
-run_dir = "/home/sandeep/QA/NO_TLS_PERF_TEST-16-11-2026-RUN-1"
+run_dir = "/home/sandeep/QA/TLS_COMPATIBLITY_443-28-11-2026-RUN-1"
 script_path = "/home/sandeep/idevsutil_qa_package/main.py"
 filelist_path = "/home/sandeep/filelist.txt"
 
@@ -14,25 +14,29 @@ filelist_path = "/home/sandeep/filelist.txt"
 def run_instance(instance_id):
     start_time = datetime.datetime.now()
 
-    log_filename = f"{run_dir}/instance_{instance_id}_no_tls_run_1_16th_nov.log"
+    log_filename = (
+        f"{run_dir}/instance_{instance_id}_tls_compatibility_443_28th_nov_run_1.log"
+    )
 
     cmd = [
         "python3.14",
         script_path,
         "--user",
-        "test6",
+        "test_tls",
         "--server",
-        "evstlsserver.idrive.com",
+        "evsblr2.idrive.com",
         "--port",
         "443",
         "--tls",
-        "0",
+        "1",
         "--dedup",
         "1",
         "--workspace",
         run_dir,
         "--password",
-        "1234",
+        "123456",
+        "--pvt-key",
+        "123456",
         "--auto-run",
         "1",
         "--fileListPath",

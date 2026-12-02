@@ -648,7 +648,7 @@ class FileTreeDatabase:
 
         return self._row_to_dict(row)
 
-    def get_record(self, uid: str) -> IBTableRecord | None:
+    def get_record(self, uid: str) -> dict[str, Any] | None:
         self._validate_uid(uid)
 
         row = self.conn.execute(
@@ -660,7 +660,7 @@ class FileTreeDatabase:
             (uid,),
         ).fetchone()
 
-        return IBTableRecord.from_row(row) if row else None
+        return self._row_to_dict(row)
 
     def get_trash_record(self, uid: str) -> TrashRecord | None:
         self._validate_uid(uid)
@@ -1224,6 +1224,104 @@ class FileTreeDatabase:
 
             if cursor.rowcount == 0:
                 raise KeyError(f"No version exists for uid={uid!r}, verid={verid}")
+
+    def rename(self, uid: str, new_name: str) -> dict[str, Any] | None:
+        """
+        Rename an existing file or folder in ibtable.
+        """
+        self._validate_uid(uid)
+
+        if not new_name or not new_name.strip():
+            raise ValueError("new_name must not be empty")
+
+        if "/" in new_name:
+            raise ValueError("new_name must not contain path separators")
+
+        with self.conn:
+            try:
+                cursor = self.conn.execute(
+                    """
+                    UPDATE ibtable
+                    SET name = ?
+                    WHERE uid is ?
+                    """,
+                    (new_name, uid),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"An item named {new_name!r} already exists in the same folder"
+                ) from exc
+
+            if cursor.rowcount == 0:
+                raise KeyError(f"No ibtable node exists with uid={uid!r}")
+
+            updated = self.conn.execute(
+                "SELECT * FROM ibtable WHERE uid = ?",
+                (uid,),
+            ).fetchone()
+
+            return self._row_to_dict(updated)
+
+    def move_within(
+        self, uid: str, new_parent_id: str | None = None
+    ) -> dict[str, Any] | None:
+        self._validate_uid(uid)
+
+        if uid == new_parent_id:
+            raise ValueError("Cannot move a node into itself")
+
+        with self.conn:
+            node = self.conn.execute(
+                "SELECT * FROM ibtable WHERE uid = ?",
+                (uid,),
+            ).fetchone()
+            if not node:
+                raise ValueError(f"Node {uid!r} does not exist")
+
+            if new_parent_id is not None:
+                parent = self.conn.execute(
+                    "SELECT is_folder FROM ibtable WHERE uid = ?",
+                    (new_parent_id,),
+                ).fetchone()
+                if not parent:
+                    raise ValueError(f"Parent {new_parent_id!r} does not exist")
+                if not parent["is_folder"]:
+                    raise ValueError(
+                        f"Parent {new_parent_id!r} is a file, not a folder"
+                    )
+
+                # Prevent moving a folder into one of its own descendants
+                if node["is_folder"]:
+                    is_descendant = self.conn.execute(
+                        """
+                        WITH RECURSIVE subtree(uid) AS (
+                            SELECT uid FROM ibtable WHERE uid = ?
+                            UNION ALL
+                            SELECT c.uid FROM ibtable c
+                            INNER JOIN subtree s ON c.parent_id = s.uid
+                        )
+                        SELECT 1 FROM subtree WHERE uid = ?
+                        """,
+                        (uid, new_parent_id),
+                    ).fetchone()
+                    if is_descendant:
+                        raise ValueError("Cannot move a folder into its own descendant")
+
+            try:
+                updated = self.conn.execute(
+                    """
+                    UPDATE ibtable
+                    SET parent_id = ?
+                    WHERE uid = ?
+                    """,
+                    (new_parent_id, uid),
+                ).fetchone()
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Destination already contains an item named {node['name']!r}"
+                ) from exc
+
+            return self._row_to_dict(updated)
 
     # -----------------------------------------------------------------------
     # Upsert
@@ -1789,6 +1887,185 @@ class FileTreeDatabase:
             )
 
         return restored
+
+    def _copy_subtree_within(
+        self,
+        uid: str,
+        *,
+        new_parent_id: str | None = None,
+        copy_versions: bool = False,
+    ) -> dict[str, str] | None:
+        """
+        Copy the subtree rooted at `uid` into `ibtable` with newly generated UIDs.
+
+        Does not alter `name`; fails and rolls back if inserting violates any
+        constraint (such as UNIQUE on parent_id, name, is_folder, device_id,
+        computer_id, isRegularFile).
+
+        Returns:
+            Mapping of `{old_uid: new_uid}` on success, or `None` on failure.
+        """
+        self._validate_uid(uid)
+
+        try:
+            rows = self.conn.execute(
+                """
+                WITH RECURSIVE subtree AS (
+                    SELECT
+                        uid,
+                        parent_id,
+                        is_folder,
+                        name,
+                        mdt,
+                        save_time,
+                        label,
+                        size,
+                        vernum,
+                        checksum,
+                        backuptime,
+                        device_id,
+                        computer_id,
+                        isRegularFile,
+                        0 AS depth
+                    FROM ibtable
+                    WHERE uid = :uid
+
+                    UNION ALL
+
+                    SELECT
+                        c.uid,
+                        c.parent_id,
+                        c.is_folder,
+                        c.name,
+                        c.mdt,
+                        c.save_time,
+                        c.label,
+                        c.size,
+                        c.vernum,
+                        c.checksum,
+                        c.backuptime,
+                        c.device_id,
+                        c.computer_id,
+                        c.isRegularFile,
+                        s.depth + 1
+                    FROM ibtable AS c
+                    INNER JOIN subtree AS s
+                        ON c.parent_id = s.uid
+                )
+                SELECT *
+                FROM subtree
+                ORDER BY depth ASC
+                """,
+                {"uid": uid},
+            ).fetchall()
+
+            if not rows:
+                return None
+
+            uid_map: dict[str, str] = {row["uid"]: self._new_uid() for row in rows}
+            # root_row = rows[0]
+            # target_parent = (
+            #     new_parent_id if new_parent_id is not None else root_row["parent_id"]
+            # )
+            target_parent = new_parent_id
+
+            if target_parent is not None:
+                parent_exists = self.conn.execute(
+                    "SELECT 1 FROM ibtable WHERE uid = ?",
+                    (target_parent,),
+                ).fetchone()
+                if parent_exists is None:
+                    raise ValueError(
+                        f"Target parent uid={target_parent!r} does not exist in ibtable"
+                    )
+
+            now_ts = self._now()
+
+            with self.conn:
+                for idx, row in enumerate(rows):
+                    old_uid = row["uid"]
+                    mapped_uid = uid_map[old_uid]
+                    mapped_parent_id = (
+                        target_parent if idx == 0 else uid_map[row["parent_id"]]
+                    )
+
+                    self.conn.execute(
+                        """
+                        INSERT INTO ibtable (
+                            uid,
+                            parent_id,
+                            is_folder,
+                            name,
+                            mdt,
+                            save_time,
+                            label,
+                            size,
+                            vernum,
+                            checksum,
+                            backuptime,
+                            device_id,
+                            computer_id,
+                            isRegularFile
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mapped_uid,
+                            mapped_parent_id,
+                            row["is_folder"],
+                            row["name"],
+                            row["mdt"],
+                            now_ts,
+                            row["label"],
+                            row["size"],
+                            row["vernum"],
+                            row["checksum"],
+                            row["backuptime"],
+                            row["device_id"],
+                            row["computer_id"],
+                            row["isRegularFile"],
+                        ),
+                    )
+
+                    if copy_versions:
+                        self.conn.execute(
+                            """
+                            INSERT INTO versions (
+                                uid,
+                                verid,
+                                checksum,
+                                backuptime,
+                                mdt,
+                                parent_id,
+                                size,
+                                isRegularFile
+                            )
+                            SELECT
+                                ?,
+                                verid,
+                                checksum,
+                                backuptime,
+                                mdt,
+                                ?,
+                                size,
+                                isRegularFile
+                            FROM versions
+                            WHERE uid = ?
+                            """,
+                            (mapped_uid, mapped_parent_id, old_uid),
+                        )
+
+            return uid_map
+        except sqlite3.IntegrityError as e:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            print("Unique/integrity constraint failed while copying subtree:", e)
+            return None
+        except Exception as e:
+            if self.conn.in_transaction:
+                self.conn.rollback()
+            print("Error copying subtree within ibtable:", e)
+            return None
 
     def _copy_subtree_to_trash(self, uid: str) -> bool:
         """

@@ -23,12 +23,12 @@ class SearchSuite:
         idevs: IdevsUtil,
         run_dir: Optional[Path] = None,
         db: FileTreeDatabase | None = None,
-        files: List[Path] = [],
+        files: list[Path] = [],
     ):
         self.tool = idevs
         self.files = files
         self.run_dir = run_dir or idevs.run_dir
-        self.results: List[Result] = []
+        self.results: list[Result] = []
         self.isSearchSuiteRunning = False
         self.seed = 1234
         self.db = db
@@ -636,8 +636,8 @@ class SearchSuite:
         itemsFound = self._extract_fname(details)
         result = self.validate_search(itemsToMatch=set(), itemsFoundInSearch=itemsFound)
 
-    def _extract_fname(self, stdout: str) -> set:
-        pattern = r'fname="([^"]*)"'
+    def _extract_fname(self, stdout: str, pattern: str = r'fname="([^"]*)"') -> set:
+        # pattern = r'fname="([^"]*)"'
         itemsFound = re.findall(pattern, stdout)
         _set = set()
         for item in itemsFound:
@@ -678,20 +678,22 @@ class SearchSuite:
 
         return toDelete
 
-    def create_filelist_for_trash(
-        self, name="MTO_list.txt", seed: int = 1234
+    def create_fl_get_choice(
+        self, name="MTO_list.txt", seed: int = 1234, table: str = "trash"
     ) -> dict[str, Any]:
         if self.db is None:
             raise ValueError("DB Not available")
 
-        deleted_items = self.db.get_all(table="trash")
+        deleted_items = self.db.get_all(table=table)
         to_delete = []
         rng = random.Random(seed)
 
         choice = rng.choice(deleted_items)
 
         path = self.db.get_path_by_uid(
-            choice["uid"], table="trash", parent_id_ibtable=choice["parent_id_ibtable"]
+            choice["uid"],
+            table=table,
+            parent_id_ibtable=choice["parent_id_ibtable"] if table == "trash" else None,
         )
         if not int(choice["is_folder"]) and path is not None:
             path = path.rstrip("/")
@@ -704,10 +706,180 @@ class SearchSuite:
                 f.writelines(path + "\n")
         return {"fl": fl, "choice": choice}
 
-    def delete_from_trash(self, v: int, seed: int = 1234):
-        data = self.create_filelist_for_trash(
-            name="delete_from_trash_list.txt", seed=seed
+    def move_within(self, v: int, seed: int = 1234, mode: str = "move"):
+        if self.db is None:
+            raise ValueError("DB Not available")
+
+        fl_name = "move_within.txt"
+        if mode == "rename":
+            fl_name = "rename_within.txt"
+        data = self.create_fl_get_choice(name=fl_name, table="ibtable", seed=seed)
+        fl = data["fl"]
+        choice = data["choice"]
+        path = self.db.get_path_by_uid(uid=choice["uid"])
+        if path is None:
+            raise ValueError("Selected Item not found in DB")
+
+        args = ["--rename2", f"--files-from={fl}"]
+        args.append("--xml-output")
+        args.append(self.tool.remote())
+        parent_id = None
+        uid = choice["uid"]
+
+        old_path = self.db.get_path_by_uid(uid=uid)
+        if old_path is None:
+            raise ValueError(f"Key {uid} not found")
+
+        name = Path(old_path).name  # parent_id = NULL
+        new_path = "/"
+        log_name = f"move_withing_{v}"
+        test_id = f"MOVE-WITHIN-{v:03d}"
+        description = "Move within"
+
+        if mode == "move":
+            # move the file/folder to root
+            new_path = "/" + name  # parent_id = NULL
+            log_name = f"move_withing_{v}"
+            description = f"Move item from {old_path} to {new_path}"
+
+            self.db.move_within(uid=uid, new_parent_id=parent_id)
+
+        if mode == "rename":
+            # rename the file/folder chosen
+            new_name = name + "_renamed"
+            new_path = Path(old_path).parent.joinpath(new_name)
+            log_name = f"rename_{v}"
+            test_id = f"RENAME-{v}"
+            description = f"Rename item from - {name} to {new_name}"
+
+            self.db.rename(uid=uid, new_name=new_name)
+
+        oldPaths = set()
+        oldPaths.add(str(old_path))
+        newPaths = set()
+        newPaths.add(str(new_path))
+
+        with Path(fl).open("w", encoding="utf-8") as f:
+            f.write(f"--o={str(old_path).rstrip('/')}\n")
+            f.write(f"--n={new_path}\n")
+
+        r = self.tool.run(args, name=log_name)
+        if r is None:
+            raise ValueError("Move within CLI failed")
+        out = r["stdout"]
+        oldname_pattern = r'oldname="([^"]*)"'
+        newname_pattern = r'newname="([^"]*)"'
+        oldPathsInCloud = list(self._extract_fname(stdout=out, pattern=oldname_pattern))
+        newPathsInCloud = list(self._extract_fname(stdout=out, pattern=newname_pattern))
+
+        newItemsToCompare = set([line.rstrip("/") for line in newPathsInCloud])
+        oldItemsToCompare = set([line.rstrip("/") for line in oldPathsInCloud])
+        try:
+            for path in newPaths:
+                newItemsToCompare.remove(path.rstrip("/"))
+            for path in oldPaths:
+                oldItemsToCompare.remove(path.rstrip("/"))
+        except Exception as e:
+            print(e)
+
+        result = {
+            "expected": len(newPaths),
+            "passed": False,
+            "actual": len(newPathsInCloud),
+        }
+
+        if len(newItemsToCompare) == 0 and len(oldItemsToCompare) == 0:
+            result["passed"] = True
+
+        self._record(
+            test_id=test_id,
+            description=description,
+            result=result,
+            details=out,
+            duration=r["duration"],
         )
+
+    def copy_within(self, v: int, seed: int = 1234):
+        data = self.create_fl_get_choice(
+            name="copy_within.txt", table="ibtable", seed=seed
+        )
+        fl = data["fl"]
+        choice = data["choice"]
+        args = ["--copy-within"]
+        args.append(f"--files-from={fl}")
+        args.append("--xml-output")
+        args.append(self.tool.remote())
+        r = self.tool.run(args=args, name=f"copy_within_{v}")
+        if r is None:
+            raise ValueError("Copy Within Failed")
+        if self.db is None:
+            raise ValueError("DB Not available")
+        copied_id = self.db._copy_subtree_within(
+            choice["uid"], new_parent_id=None, copy_versions=True
+        )
+        if copied_id is None:
+            raise ValueError(f"id {choice['uid']} not found")
+        items = []
+        path_dirs = {}
+        new_uid = copied_id[choice["uid"]]
+        choice = self.db.get_record(new_uid)
+        if choice is None:
+            raise ValueError(f"id {new_uid} not found")
+
+        if int(choice["is_folder"]):
+            children = self.db.list_children(choice["uid"])
+            items.append(choice)
+            items.extend(children)
+        else:
+            items.append(choice)
+
+        for item in items:
+            path = self.db.get_path_by_uid(uid=item["uid"])
+            if path is not None:
+                p = path.rstrip("/")
+                if not int(item["is_folder"]):
+                    p = str(Path(path).parent)
+                if p not in path_dirs:
+                    path_dirs[p] = [item]
+                else:
+                    path_dirs[p].append(item)
+
+        for path, children in path_dirs.items():
+            p = Path(path).name
+            r = self.tool.auth_list(
+                isSuiteRunning=True, remotePath=path, name=f"auth_list_{p}"
+            )
+            if r is None:
+                raise ValueError("Auth List failed")
+            names = self._extract_fname(stdout=r["stdout"])
+            for item in children:
+                name = item["name"]
+                try:
+                    names.remove(name)
+                except Exception as e:
+                    print("Key not found: ", e)
+
+            status = "FAIL"
+            if len(names) == 0:
+                status = "PASS"
+            test_id = f"copy_within_{v}"
+            description = "copy within"
+            self.results.append(
+                Result(
+                    test_id=test_id,
+                    expected="",
+                    actual="",
+                    description=description,
+                    status=status,
+                    build=f"{self.tool.build.name} - {self.tool.build.release}",
+                    details="",
+                    duration=r["duration"],
+                )
+            )
+            print(f"[{status}] {test_id} - {description}")
+
+    def delete_from_trash(self, v: int, seed: int = 1234):
+        data = self.create_fl_get_choice(name="delete_from_trash_list.txt", seed=seed)
         fl = data["fl"]
         choice = data["choice"]
         r = self.tool.delete_from_trash(
@@ -761,7 +933,6 @@ class SearchSuite:
 
         for item in itemsSupposedToBeDeleted:
             try:
-                print("item:: ", item)
                 itemsToCompare.remove(item)
             except Exception as e:
                 print(f"Key Not found: {e}", item)
@@ -787,7 +958,7 @@ class SearchSuite:
         )
 
     def move_to_original(self, v: int, seed: int = 1234):
-        data = self.create_filelist_for_trash(name="MTO_list.txt", seed=seed)
+        data = self.create_fl_get_choice(name="MTO_list.txt", seed=seed)
         fl = data["fl"]
         choice = data["choice"]
 
@@ -861,7 +1032,6 @@ class SearchSuite:
 
             test_id = f"MOVE-TO-ORIGINAL-{v:03d}"
             description = "Move to Original from trash"
-
             self._record(
                 test_id=test_id,
                 description=description,
@@ -897,7 +1067,10 @@ class SearchSuite:
 
         self.search_simple(v=1, filesOnly=False, foldersOnly=False)
         self.search_simple(v=2, filesOnly=True, foldersOnly=False)
-        self.search_simple(v=3, filesOnly=False, foldersOnly=True)
+
+        if not int(self.tool.env.dedup):
+            self.search_simple(v=3, filesOnly=False, foldersOnly=True)
+
         self.search_trash(toBeMatched=set(), v=4, expected=0)
 
         deletedItemsToMatch = self.delete_items(v=5, seed=12022024)
@@ -918,9 +1091,14 @@ class SearchSuite:
 
         self.search_recent_files(v=9, recent=10)
 
-        self.move_to_original(v=10)
+        self.move_to_original(v=10, seed=9611)
 
-        self.delete_from_trash(v=11)
+        self.delete_from_trash(v=11, seed=8928)
+
+        if not int(self.tool.env.dedup):
+            self.copy_within(v=12, seed=9611)
+            self.move_within(v=13, seed=9611, mode="move")
+            self.move_within(v=14, seed=8928, mode="rename")
 
         # self.search_all()
         # self.search_file_index64()

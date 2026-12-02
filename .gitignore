@@ -17,6 +17,7 @@ dist/
 downloads/
 eggs/
 .eggs/
+*.pyc
 lib/
 lib64/
 parts/

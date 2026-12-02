@@ -38,6 +38,7 @@ def parse_args():
         default=0,
         help="Over Rides Dedup",
     )
+    parser.add_argument("--use-stdin", default=0)
 
     parser.add_argument(
         "--remote-root",

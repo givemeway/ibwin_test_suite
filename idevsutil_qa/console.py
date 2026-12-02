@@ -105,12 +105,11 @@ class Console:
 
     def run_sanity_suite(self):
         # 1. Delete old account
-        self.delete_account()
         if not int(self.env.auto_run):
+            self.delete_account()
             self.conn = self.db()
-
-        # 2. create account & configure account
-        self.create_account(isSuiteRunning=True)
+            # 2. create account & configure account
+            self.create_account(isSuiteRunning=True)
         # 3. run the backup
         backup_set = ""
         if not int(self.env.auto_run):
@@ -132,8 +131,8 @@ class Console:
         )
         # build the file & folder list in the sqlite3 tables
         # files = getFilePaths(self.run_dir, self.testFiles)
-        self.search_suite().run_full_suite()
         if not int(self.env.auto_run) and self.conn is not None:
+            self.search_suite().run_full_suite()
             self.conn.close()
 
         # accumulate the results
@@ -236,6 +235,9 @@ class Console:
             self.env.use_tls = int(
                 input(f"Use TLS : [{self.env.use_tls}]").strip() or self.env.use_tls
             )
+            self.env.stdin = int(
+                input(f"Use STDIN: [{self.env.stdin}]").strip() or self.env.stdin
+            )
 
         else:
             if isinstance(args, argparse.Namespace):
@@ -253,6 +255,7 @@ class Console:
                 self.env.server_root = args.server_root
                 self.env.use_tls = args.tls
                 self.env.auto_run = args.auto_run
+                self.env.stdin = args.use_stdin
                 print("\n" + "-" * 90)
                 print("Environment Configured")
                 print("-" * 90)
@@ -271,6 +274,7 @@ class Console:
                 print(f"\n Server Root      : [{self.env.server_root}]")
                 print(f"\n Use TLS          : [{self.env.use_tls}]")
                 print(f"\n Auto Run         : [{self.env.auto_run}]")
+                print(f"\n Use STDIN        : [{self.env.stdin}]")
                 print("\n" + "-" * 90)
 
             else:
@@ -328,6 +332,9 @@ class Console:
                 )
                 self.env.use_tls = int(
                     input(f"Use TLS : [{self.env.use_tls}]").strip() or self.env.use_tls
+                )
+                self.env.stdin = int(
+                    input(f"Use STDIN: [{self.env.stdin}]").strip() or self.env.stdin
                 )
         if not isReconfigure:
             print("Environment Configuration")
@@ -526,7 +533,7 @@ class Console:
 
     def menu(self):
         if int(self.env.auto_run):
-            self.build = self.builds["25"]
+            self.build = self.builds["29"]
             self.run_sanity_suite()
             return
 

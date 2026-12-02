@@ -258,6 +258,7 @@ class Environment:
     linkFileListPath: str = "/home/sandeep/filelist_link.txt"
     userRoot: str = "/home/opt/data"
     auto_run: int = 0
+    stdin: int = 0
 
 
 @dataclass

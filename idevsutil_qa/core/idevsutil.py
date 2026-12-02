@@ -10,7 +10,7 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
-from typing import List, Dict
+from typing import List, Dict, Any
 from dataclasses import asdict
 
 from ..config import load_builds
@@ -86,7 +86,7 @@ class IdevsUtil:
 
     def convert_to_utf8_enc_cmd(
         self, args: list[str], executable: str
-    ) -> list[str] | None:
+    ) -> dict[str, Any] | None:
         if self.build.isTestBed == 1 and self.env.port:
             args.append(f"--port={self.env.port}")
 
@@ -163,7 +163,11 @@ class IdevsUtil:
             return
 
         credFilePath = Path(self.build.working_dir).joinpath("args.txt" + "_.c9fd7dd")
-        create_cred_file(credFilePath, enc_psd, enc_pk)
+        if not int(self.env.stdin):
+            print("Creating Cred File ==> ", credFilePath)
+            create_cred_file(credFilePath, enc_psd, enc_pk)
+        else:
+            print(f"Not Creating the Cred File ==> {Path(credFilePath).name}")
 
         try:
             p = subprocess.run(
@@ -211,7 +215,7 @@ class IdevsUtil:
                 return
             cmd = [executable, f"--cmd={enc_cmd}"]
             print(f"--cmd={enc_cmd}")
-            return cmd
+            return {"cmd": cmd, "enc_psd": enc_psd, "enc_pk": enc_pk}
         except subprocess.TimeoutExpired as e:
             rc, out, err = -1, e.stdout or "", f"TIMEOUT after {self.env.timeout}s"
             return
@@ -252,12 +256,12 @@ class IdevsUtil:
 
             if (
                 self.env.private_key
-                and not self.env.use_utf8_encryption
+                and not int(self.env.use_utf8_encryption)
                 and not any(re.match(r"--pvt-key", arg) for arg in args)
             ):
                 cmd.append(f"--pvt-key={self.env.private_key}")
 
-            if not self.env.use_utf8_encryption and not any(
+            if not int(self.env.use_utf8_encryption) and not any(
                 re.match(r"--password-file", arg) for arg in args
             ):
                 cmd.append(f"--password-file={self.env.password}")
@@ -279,9 +283,18 @@ class IdevsUtil:
             print(f"BUILD   : {self.build.name} / {self.build.release}")
             print(f"COMMAND : {command_line(cmd)}")
             print("=" * 90)
-
+            string_payload: str | None = None
             if self.env.use_utf8_encryption:
-                cmd = self.convert_to_utf8_enc_cmd(args, executable)
+                out = self.convert_to_utf8_enc_cmd(args, executable)
+                if out is None:
+                    raise ValueError("UTF8 encryption failed")
+                cmd = out["cmd"]
+                if cmd is None:
+                    raise ValueError("CMD Error")
+                if self.env.stdin:
+                    enc_psd = out["enc_psd"]
+                    enc_pk = out["enc_pk"]
+                    string_payload = f"{enc_psd}$$${enc_pk}\n"
 
             start = time.perf_counter()
             if isinstance(cmd, list):
@@ -289,6 +302,7 @@ class IdevsUtil:
                     p = subprocess.run(
                         cmd,
                         capture_output=True,
+                        input=string_payload,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
@@ -713,6 +727,9 @@ class IdevsUtil:
                     return
                 if enc == "PRIVATE":
                     enc_key = input(" Enter Private Key: ").strip()
+            self.env.username = user
+            self.env.password = password
+            self.env.private_key = enc_key
             a = self.get_enc_psd(user, password)
             enc_psd = a["stdout"].strip("\n").split("\n")[-1]
             print("enc_psd: ", enc_psd)
